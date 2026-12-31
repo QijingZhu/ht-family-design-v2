@@ -29,9 +29,9 @@
 
 `events.jsonl` 只追加，每条含 `seq / event / node / data / prev / hash`，`hash = sha256(prev + "\n" + canonical({seq,event,node,data}))`。
 事件类型：`run_began`、`node_passed`、`node_failed`、`confirmed`、`node_retried`、`run_accepted`。
-`state.json` 是账本的投影：删掉可按账本重建，手改会被 `verify` 查出。`verify` 重算整条链，并与 `state.json`、`run.json` 对账；任一对不上即报 `VERIFY FAIL`。
+`state.json` 是账本的投影：删掉可按账本重建，手改会被 `verify` 查出。`verify` 重算整条链，并对账四件事：`run.json` 的 `mode / demand_digest / plan_digest` 与建账事件一致、计划内容重算摘要等于 `plan_digest`、`state.json` 与账本重放一致（`accepted`、每个节点的 `status` 与 `attempts`）；任一对不上即报 `VERIFY FAIL`。
 边界：能发现改内容、插条目、改顺序；发现不了把末尾整条删掉。
-`status` 同样做这套核对，账本或状态对不上时退出码为 1。
+`status` 同样做这套核对，账本或状态对不上时退出码为 1。`advance` / `confirm` / `retry` 开头也先跑同一套核对：对不上直接拒绝（`advance` 退出码 2，`confirm` / `retry` 退出码 1）。
 
 ## 4. 退出码
 
@@ -39,7 +39,7 @@
 |---|---|
 | 0 | 成功（`advance`：已收口 `run_accepted`） |
 | 1 | 失败（验证命令不过 / 审查 REJECT 等） |
-| 2 | 用法或配置错误（`MODE_CONFLICT` / `MODE_MISMATCH` / `RUN_EXISTS`） |
+| 2 | 用法或配置错误（`MODE_CONFLICT` / `MODE_MISMATCH` / `RUN_EXISTS`）；或 `advance` 开头对账失败（账本 / 状态 / run.json / 计划被改） |
 | 10 | 等待（等产物 / 等确认 / 等审查） |
 
 ## 5. 重试

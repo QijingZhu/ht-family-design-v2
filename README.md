@@ -28,7 +28,7 @@
 | `skills/ht-shared-v2/` | 共享内核：契约规则 + 调度脚本（目录名带 `-v2`，可与 V1 同时安装） |
 | `skills/ht-shared-v2/rules/workflow-lite-contract.md` | 节点类型、通过条件、账本、退出码、重试 |
 | `skills/ht-shared-v2/scripts/workflow_lite.py` | 引擎：`begin / advance / status / confirm / retry / verify`（单文件，只用标准库） |
-| `tests/` | 自测（16 项，unittest） |
+| `tests/` | 自测（19 项，unittest） |
 | `install.sh` | 一键安装 / 卸载 |
 
 > 这是**公开核心版**：11 节点缩小计划 + 引擎 + 门禁 + 账本。完整版的 32 节点计划、并发槽、写域冲突、隔离工作区、worker 适配层不随本仓分发。
@@ -77,7 +77,7 @@ DEMAND=./demand                 # 需求材料 + verify-commands.json
 # 1) 建档并冻结模式（-f serial 默认 / -x 全局依赖）
 $WL begin --run-dir $RUN --demand $DEMAND -f
 
-# 2) 推进（退出码：0 收口 / 1 失败 / 2 用法或配置错误 / 10 等待）
+# 2) 推进（退出码：0 收口 / 1 失败 / 2 用法或配置错误、对账失败 / 10 等待）
 $WL advance --run-dir $RUN
 
 # 3) 等产物、等确认时按提示补齐：
@@ -115,7 +115,8 @@ python3 -m unittest discover -s tests -v
 
 覆盖：模式互斥/冻结/幂等、serial 与 `-x` 的调度差异、确认门未到不许确认、确认码错与重用、上游变动后确认码失效、
 审查回执规则（缺回执 / 摘要不符 / REJECT 无锚点）、终审绑定代码内容、验证命令通过与失败重试上限、需求快照防改、
-账本链完整与篡改检测、删 state.json 按账本重建、手改 state.json / run.json 被 verify 查出、终态收口。
+账本链完整与篡改检测、删 state.json 按账本重建、手改 state.json / run.json / 计划内容被 verify 查出、
+advance / confirm / retry 开头对账并拒绝被改过的状态、模式或计划、终态收口。
 
 ---
 

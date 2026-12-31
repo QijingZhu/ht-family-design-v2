@@ -32,6 +32,6 @@ V2 只有一套引擎：`ht-shared-v2/scripts/workflow_lite.py`（安装在 `~/.
 7. **失败与重试**：失败节点先修，再 `workflow_lite.py retry --run-dir <运行目录> --node <节点>` 后 `advance`；
    每个节点最多重试 1 次（总尝试 2 次）；用满后引擎拒绝再重试，提示转人处理。
 8. **收口**：终端节点 `final-review` 通过后，账本追加 `run_accepted`，`advance` 返回 0。
-   随时 `workflow_lite.py verify --run-dir <运行目录>` 重算事件链并与 state / run.json 对账，确认账本没被改过。
+   随时 `workflow_lite.py verify --run-dir <运行目录>` 重算事件链并与 state / run.json / 计划摘要对账，确认账本没被改过。
 
 不要做的事：不要跳过确认门直接改 state；不要自己给自己写审查回执；不要绕过 verify 命令。

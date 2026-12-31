@@ -232,12 +232,14 @@ def demand_intact(run_dir, run):
 
 
 def verify_all(run_dir):
-    """核对三件事：事件链完整、run.json 与建账事件一致、state.json 与账本重放一致。"""
+    """核对四件事：事件链完整、run.json 与建账事件一致、计划内容与 plan_digest 一致、state.json 与账本重放一致。"""
     events = read_events(run_dir)
     ok, msg = verify_chain(events)
     if not ok:
         return False, msg
     run = load_run(run_dir)
+    if sha256_text(canonical(run.get("plan"))) != run.get("plan_digest"):
+        return False, "run.json 的 plan 内容与 plan_digest 对不上（计划被改过？）"
     first = events[0] if events else {}
     began = first.get("data", {}) if first.get("event") == "run_began" else {}
     for key in ("mode", "demand_digest", "plan_digest"):
@@ -378,6 +380,10 @@ def print_board(run, state):
 
 
 def do_advance(run_dir, quiet=False):
+    ok, msg = verify_all(run_dir)
+    if not ok:
+        print("账本/状态校验失败：%s" % msg)
+        return 2
     run = load_run(run_dir)
     if not demand_intact(run_dir, run):
         print("需求快照被改过（demand 摘要与建档时对不上）：请重新建一个新的 run")
@@ -569,6 +575,10 @@ def cmd_confirm(args):
             print("找不到确认节点：%s" % args.node)
             return 2
         nid = node["id"]
+        ok, msg = verify_all(args.run_dir)
+        if not ok:
+            print("账本/状态校验失败：%s" % msg)
+            return 1
         if has_event(events, "confirmed", nid):
             print("确认码已用过：%s 已经确认过，一次性确认码不能复用" % nid)
             return 1
@@ -598,6 +608,10 @@ def cmd_confirm(args):
 
 def cmd_retry(args):
     with locked(args.run_dir):
+        ok, msg = verify_all(args.run_dir)
+        if not ok:
+            print("账本/状态校验失败：%s" % msg)
+            return 1
         state = load_state(args.run_dir)
         st = state["nodes"].get(args.node)
         if st is None:

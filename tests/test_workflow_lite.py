@@ -358,6 +358,79 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(rc, 1, out)
             self.assertIn("run.json 的 mode 与建账事件对不上", out)
 
+    def test_advance_refuses_tampered_state_and_run_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, _ = begin(tmp)
+            pass_stage1_to_confirm(run_dir)
+            # 手改 state.json 把终端节点写成 passed：advance 必须拒，不能照 state 判收口
+            st = state_of(run_dir)
+            st["nodes"]["final-review"]["status"] = "passed"
+            (run_dir / "state.json").write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("账本/状态校验失败", out)
+            # 删掉被改的 state.json：advance 按账本重建，恢复正常
+            (run_dir / "state.json").unlink()
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 10, out)
+            # 改 run.json 的 mode
+            run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+            run["mode"] = "x"
+            (run_dir / "run.json").write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("mode 与建账事件对不上", out)
+            # 同时改 run.json 的 demand_digest
+            run["mode"] = "serial"
+            run["demand_digest"] = "0" * 64
+            (run_dir / "run.json").write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("demand_digest 与建账事件对不上", out)
+
+    def test_plan_tamper_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, _ = begin(tmp)
+            pass_stage1_to_confirm(run_dir)
+            # 把确认节点改成普通工作节点：旧版会直接判通过（门被绕开且 verify 全绿）
+            run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+            for node in run["plan"]:
+                if node["id"] == "user-confirm":
+                    node["kind"] = "work"
+            (run_dir / "run.json").write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("plan 内容与 plan_digest 对不上", out)
+            rc, out = run_cli("verify", "--run-dir", run_dir)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("VERIFY FAIL", out)
+            rc, out = run_cli("status", "--run-dir", run_dir)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("VERIFY FAIL", out)
+
+    def test_confirm_and_retry_refuse_tampered_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, _ = begin(tmp)
+            nonce = pass_stage1_to_confirm(run_dir)
+            st = state_of(run_dir)
+            st["nodes"]["req-scope"]["status"] = "failed"
+            (run_dir / "state.json").write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+            rc, out = run_cli("confirm", "--run-dir", run_dir, "--by", "测试人", "--nonce", nonce)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("账本/状态校验失败", out)
+            (run_dir / "state.json").unlink()
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 10, out)
+            rc, out = run_cli("confirm", "--run-dir", run_dir, "--by", "测试人", "--nonce", nonce)
+            self.assertEqual(rc, 10, out)
+            # 手改 attempts
+            st = state_of(run_dir)
+            st["nodes"]["design-core"]["attempts"] = 9
+            (run_dir / "state.json").write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+            rc, out = run_cli("retry", "--run-dir", run_dir, "--node", "design-core")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("账本/状态校验失败", out)
+
     def test_events_are_append_only_hash_chained(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir, _ = begin(tmp)
