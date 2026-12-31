@@ -71,7 +71,7 @@ PLAN = [
     {"id": "verify", "stage": 4, "kind": "verify", "depends_on": ["code"],
      "produces": ["verification/verify.json"], "write_scopes": ["verification/"]},
     {"id": "final-review", "stage": 4, "kind": "review",
-     "depends_on": ["verify", "code-style"],
+     "depends_on": ["verify", "code-style", "code"],
      "produces": ["review/final-review.json"], "write_scopes": ["review/"]},
 ]
 TERMINAL = "final-review"
@@ -172,12 +172,83 @@ def load_run(run_dir):
 
 def load_state(run_dir):
     path = Path(run_dir) / "state.json"
+    if not path.exists():
+        # state.json 是账本的投影：丢了就按账本重建（等待态由下一次 advance 重新算出）
+        run = load_run(run_dir)
+        state = replay_state(read_events(run_dir), run["plan"])
+        save_state(run_dir, state)
+        return state
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def save_state(run_dir, state):
     (Path(run_dir) / "state.json").write_text(
         json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def replay_state(events, plan):
+    st = {"schema": SCHEMA, "accepted": False,
+          "nodes": {n["id"]: {"status": "pending", "attempts": 1} for n in plan}}
+    for ev in events:
+        kind, nid, data = ev.get("event"), ev.get("node"), ev.get("data") or {}
+        node = st["nodes"].get(nid)
+        if node is not None:
+            if kind == "node_passed":
+                node["status"] = "passed"
+            elif kind == "node_failed":
+                node["status"] = "failed"
+                node["reason"] = data.get("reason", "")
+            elif kind == "node_retried":
+                node["status"] = "pending"
+                node["attempts"] = data.get("attempt", node["attempts"])
+                node.pop("reason", None)
+        if kind == "run_accepted":
+            st["accepted"] = True
+    return st
+
+
+def ledger_vs_state(state, replay):
+    """账本重放结果与 state.json 对账；对不上返回说明，对得上返回空串。"""
+    if bool(state.get("accepted")) != replay["accepted"]:
+        return "accepted 标记对不上（state=%r 账本=%r）" % (state.get("accepted"), replay["accepted"])
+    for nid, rv in replay["nodes"].items():
+        sv = (state.get("nodes") or {}).get(nid)
+        if sv is None:
+            return "state.json 缺节点 %s" % nid
+        if sv.get("attempts") != rv["attempts"]:
+            return "%s 尝试次数对不上（state=%r 账本=%r）" % (nid, sv.get("attempts"), rv["attempts"])
+        rs, ss = rv["status"], sv.get("status")
+        if rs == "passed" and ss != "passed":
+            return "%s 账本已通过但 state=%s" % (nid, ss)
+        if rs == "failed" and ss != "failed":
+            return "%s 账本已失败但 state=%s" % (nid, ss)
+        if rs == "pending" and ss in ("passed", "failed"):
+            return "%s 账本没有结论但 state=%s（state.json 被改过？）" % (nid, ss)
+    return ""
+
+
+def demand_intact(run_dir, run):
+    return digest_dir(Path(run_dir) / "demand") == run["demand_digest"]
+
+
+def verify_all(run_dir):
+    """核对三件事：事件链完整、run.json 与建账事件一致、state.json 与账本重放一致。"""
+    events = read_events(run_dir)
+    ok, msg = verify_chain(events)
+    if not ok:
+        return False, msg
+    run = load_run(run_dir)
+    first = events[0] if events else {}
+    began = first.get("data", {}) if first.get("event") == "run_began" else {}
+    for key in ("mode", "demand_digest", "plan_digest"):
+        if began.get(key) != run.get(key):
+            return False, "run.json 的 %s 与建账事件对不上" % key
+    path = Path(run_dir) / "state.json"
+    state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else replay_state(events, run["plan"])
+    diff = ledger_vs_state(state, replay_state(events, run["plan"]))
+    if diff:
+        return False, "state.json 与账本对不上：%s" % diff
+    return True, msg
 
 
 def node_output_digest(node, run_dir):
@@ -308,6 +379,9 @@ def print_board(run, state):
 
 def do_advance(run_dir, quiet=False):
     run = load_run(run_dir)
+    if not demand_intact(run_dir, run):
+        print("需求快照被改过（demand 摘要与建档时对不上）：请重新建一个新的 run")
+        return 2
     plan = run["plan"]
     plan_by = {n["id"]: n for n in plan}
     state = load_state(run_dir)
@@ -477,12 +551,11 @@ def cmd_status(args):
         if st["status"] == "waiting_review":
             print("等待审查：%s 需要 %s，subject_sha256=%s"
                   % (node["id"], node["produces"][0], st.get("subject_sha256")))
-    events = read_events(args.run_dir)
-    ok, msg = verify_chain(events)
-    print("账本：%s %s" % ("VERIFY OK" if ok else "VERIFY FAIL", msg))
+    ok, msg = verify_all(args.run_dir)
+    print("账本与状态：%s %s" % ("VERIFY OK" if ok else "VERIFY FAIL", msg))
     if state.get("accepted"):
         print("已收口")
-    return 0
+    return 0 if ok else 1
 
 
 def cmd_confirm(args):
@@ -502,10 +575,20 @@ def cmd_confirm(args):
         if not args.by.strip():
             print("--by 不能为空")
             return 2
+        if not demand_intact(args.run_dir, run):
+            print("需求快照被改过（demand 摘要与建档时对不上）：确认被拒")
+            return 1
+        if not deps_passed(node, state):
+            print("确认门还没到：%s 的前置节点还没全部通过（先补齐上游产物并 advance）" % nid)
+            return 1
+        st = state["nodes"][nid]
         ind = node_input_digest(node, plan_by, args.run_dir)
+        if st.get("status") != "waiting_confirmation" or st.get("input_digest") != ind:
+            print("先跑一次 advance：确认码还没算出来，或上游产物变过、确认码需要刷新")
+            return 1
         expected = confirm_nonce(run, ind)
         if args.nonce != expected:
-            print("确认码不对：需要先跑 advance / status 看当前确认码（上游产物变了确认码也会变）")
+            print("确认码不对：请对照 status / advance 显示的当前确认码")
             return 1
         append_event(args.run_dir, events, "confirmed", nid,
                      {"by": args.by.strip(), "nonce": expected, "input_digest": ind})
@@ -537,8 +620,7 @@ def cmd_retry(args):
 
 
 def cmd_verify(args):
-    events = read_events(args.run_dir)
-    ok, msg = verify_chain(events)
+    ok, msg = verify_all(args.run_dir)
     print(("VERIFY OK " if ok else "VERIFY FAIL ") + msg)
     return 0 if ok else 1
 

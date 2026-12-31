@@ -114,6 +114,17 @@ class ModeTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
+    def test_confirm_blocked_before_upstream_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, _ = begin(tmp)
+            # 上游产物还没写、也没 advance：即使自己按公式算出确认码也不行
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 10, out)
+            rc, out = run_cli("confirm", "--run-dir", run_dir, "--by", "测试人", "--nonce", "123456")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("确认门还没到", out)
+            self.assertEqual(state_of(run_dir)["nodes"]["user-confirm"]["status"], "pending")
+
     def test_confirm_nonce_wrong_and_reuse(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir, _ = begin(tmp)
@@ -260,6 +271,37 @@ class ModeDifferenceTests(unittest.TestCase):
                 rc, out = run_cli("advance", "--run-dir", run_dir)
                 self.assertEqual(rc, 0)
                 self.assertEqual(out.count("已收口："), 1)
+                rc, out = run_cli("verify", "--run-dir", run_dir)
+                self.assertEqual(rc, 0, out)
+
+    def test_final_review_binds_code_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, _ = begin(tmp)
+            nonce = pass_stage1_to_confirm(run_dir)
+            pass_design(run_dir, nonce)
+            write(run_dir, "code/main.py", "print('hi')\n")
+            write(run_dir, "code-style/report.md", "风格 OK\n")
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 10, out)
+            sha = state_of(run_dir)["nodes"]["final-review"]["subject_sha256"]
+            # 审查等待期间把代码改了：旧摘要的回执必须失配
+            write(run_dir, "code/main.py", "print('TAMPERED')\n")
+            write(run_dir, "review/final-review.json", json.dumps({
+                "verdict": "PASS", "reviewer": "r", "session_id": "s", "subject_sha256": sha}))
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("同版摘要不符", out)
+            self.assertFalse(state_of(run_dir)["accepted"])
+
+    def test_demand_snapshot_tamper_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, _ = begin(tmp)
+            (run_dir / "demand" / "verify-commands.json").write_text(
+                json.dumps([{"name": "always-pass", "cmd": [sys.executable, "-c", "pass"]}]),
+                encoding="utf-8")
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("需求快照被改过", out)
 
 
 class LedgerTests(unittest.TestCase):
@@ -283,8 +325,38 @@ class LedgerTests(unittest.TestCase):
 
             # status 里的账本一行也要报失败
             rc, out = run_cli("status", "--run-dir", run_dir)
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 1)
             self.assertIn("VERIFY FAIL", out)
+
+    def test_state_rebuilt_from_ledger_and_tamper_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, _ = begin(tmp)
+            nonce = pass_stage1_to_confirm(run_dir)
+            # state.json 删掉：advance 按账本重建，确认码能重新算出来
+            (run_dir / "state.json").unlink()
+            rc, out = run_cli("advance", "--run-dir", run_dir)
+            self.assertEqual(rc, 10, out)
+            st = state_of(run_dir)
+            self.assertEqual(st["nodes"]["align"]["status"], "passed")
+            self.assertEqual(st["nodes"]["user-confirm"]["nonce"], nonce)
+            rc, out = run_cli("verify", "--run-dir", run_dir)
+            self.assertEqual(rc, 0, out)
+            # 手改 state.json 把没通过的节点写成 passed：verify 必须报不一致
+            st["nodes"]["code"]["status"] = "passed"
+            (run_dir / "state.json").write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+            rc, out = run_cli("verify", "--run-dir", run_dir)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("state.json 与账本对不上", out)
+            # 手改 run.json 的 mode：verify 也要报
+            (run_dir / "state.json").write_text(json.dumps({
+                "schema": "ht-workflow-lite-public/v1", "accepted": False,
+                "nodes": st["nodes"]}, ensure_ascii=False), encoding="utf-8")
+            run = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+            run["mode"] = "x"
+            (run_dir / "run.json").write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
+            rc, out = run_cli("verify", "--run-dir", run_dir)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("run.json 的 mode 与建账事件对不上", out)
 
     def test_events_are_append_only_hash_chained(self):
         with tempfile.TemporaryDirectory() as tmp:
